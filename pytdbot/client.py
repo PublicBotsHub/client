@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from importlib import import_module
 from importlib import reload as reload_module
 from inspect import iscoroutinefunction
+from json import dumps
 from logging import DEBUG, getLogger
 from os.path import join as join_path
 from pathlib import Path
@@ -28,6 +30,7 @@ from .handlers import Decorators, Handler
 from .methods import Methods
 from .types import LogStream, Plugins
 from .utils import (
+    MediaAlbumFuture,
     create_extra_id,
     deepdiff,
     dict_to_obj,
@@ -37,6 +40,18 @@ from .utils import (
     obj_to_dict,
     obj_to_json,
 )
+
+_MAX_SYNC_PARSE_LENGTH = 4096
+_MAX_EARLY_SEND_RESULTS = 1024
+
+
+@dataclass
+class _PendingMessageResponses:
+    count: int = 0
+    completed: dict[tuple[int, int], types.Message | types.Error] = field(
+        default_factory=dict
+    )
+    overflowed: bool = False
 
 
 class Client(Decorators, Methods):
@@ -90,13 +105,16 @@ class Client(Decorators, Methods):
             If set to true, the library will maintain a cache of users, basic groups, supergroups, channels and secret chats. Implies ``use_file_database``. Default is ``True``
 
         use_message_database (``bool``, *optional*):
-            If set to true, the library will maintain a cache of chats and messages. Implies use_chat_info_database. Default is ``True``
+            If set to true, the library will maintain a cache of chats and messages. Implies use_chat_info_database. Default is ``False``
 
         options (``dict``, *optional*):
             Pass key-value dictionary to set TDLib options. Check the list of available options at https://core.telegram.org/tdlib/options
 
         workers (``int``, *optional*):
             Number of workers to handle updates. Default is ``5``. If set to ``None``, updates will be immediately handled instead of being queued, which can impact performance.
+
+        queue_size (``int``, *optional*):
+            Maximum number of updates waiting for local workers. Defaults to ``1000``. A full queue drops new updates for user handlers while responses and internal handlers continue. Set to ``0`` for an unlimited queue.
 
         default_handlers_timeout (``float``, *optional*):
             Default timeout for handlers. If set, each handler will be awaited with this timeout (ignored if ``timeout`` is set when registering handler). Default is ``None`` (no timeout)
@@ -131,7 +149,7 @@ class Client(Decorators, Methods):
         use_test_dc: bool = False,
         use_file_database: bool = True,
         use_chat_info_database: bool = True,
-        use_message_database: bool = True,
+        use_message_database: bool = False,
         options: dict | None = None,
         workers: int = 5,
         queue_size: int = 1000,
@@ -171,7 +189,9 @@ class Client(Decorators, Methods):
         self.default_handlers_timeout = default_handlers_timeout
         self.no_updates = no_updates
         self.load_messages_before_reply = load_messages_before_reply
-        self.queue = asyncio.Queue()
+        if queue_size < 0:
+            raise ValueError("queue_size must be non-negative")
+        self.queue = asyncio.Queue(maxsize=queue_size)
         self.user_bot = user_bot
         self.my_id = (
             get_bot_id_from_token(self.__token)
@@ -180,6 +200,7 @@ class Client(Decorators, Methods):
         )
         self.client_id = None
         self.client_manager = None
+        self.__owns_client_manager = False
         self.logger = getLogger(f"{__name__}:{self.my_id or 0}")
         self.td_verbosity = td_verbosity
         self.td_log = td_log
@@ -208,7 +229,10 @@ class Client(Decorators, Methods):
         self._current_prefix_handlers: tuple = ()
         self.__command_dispatcher = None
         self._results: dict[str, asyncio.Future] = {}
+        self.__message_results: dict[tuple[int, int], asyncio.Future] = {}
+        self.__pending_message_responses: dict[int, _PendingMessageResponses] = {}
         self._workers_tasks = None
+        self.__stop_task = None
         self.__wait_login: asyncio.Event = None
         self.__authorization_state: str = None
         self.__cache = {"is_coro_filter": {}}
@@ -221,12 +245,14 @@ class Client(Decorators, Methods):
             "updateUser": self.__handle_update_user,
         }
         self.__is_queue_worker = False
+        self.__update_queue_full = False
         self.__is_closing = False
         self.__idle_event: asyncio.Event = None
         self.__closed_event: asyncio.Event = None
 
         # NATS
         self.__nc = None
+        self.__nats_requests: set[asyncio.Task] = set()
         self.__requests_subject = f"bot.{self.my_id}.requests"
         self.__updates_subject = f"bot.{self.my_id}.updates"
         self.__broadcast_subject = f"bot.{self.my_id}.broadcast"
@@ -277,6 +303,8 @@ class Client(Decorators, Methods):
             self.loop = asyncio.get_running_loop()
             self.__idle_event = asyncio.Event()
             self.__closed_event = asyncio.Event()
+            self.__is_closing = False
+            self.__stop_task = None
 
             if self.is_nats:
                 await self.__start_nats()
@@ -286,8 +314,10 @@ class Client(Decorators, Methods):
                 self.client_manager = ClientManager(
                     self, self.lib_path, self.td_verbosity, loop=self.loop
                 )
+                self.__owns_client_manager = True
                 await self.client_manager.start()
-                self.is_running = True
+
+            self.is_running = True
 
             if isinstance(self.td_log, LogStream) and not self.is_nats:
                 await self.__send(
@@ -667,21 +697,28 @@ class Client(Decorators, Methods):
         """
 
         request = obj_to_dict(request)
-        request["@extra"] = {"id": create_extra_id()}
         request_method = request["@type"].lower()
-
-        if (
-            self.logger.root.level >= DEBUG or self.logger.level >= DEBUG
-        ):  # dumping all requests may create performance issues
-            self.logger.debug(f"Sending: {obj_to_json(request, indent=4)}")
-
+        is_debug = self.logger.isEnabledFor(DEBUG)
         is_chat_attempted_load = request_method == "getchat"
         is_message_attempted_load = request_method in self.get_message_methods
 
         while True:
-            future = self._create_request_future(request)
-            await self.__send(request)
-            result = await future
+            if self.__closed_event is not None and self.__closed_event.is_set():
+                raise RuntimeError("Client is closed")
+            request_id = create_extra_id()
+            request["@extra"] = {"id": request_id}
+            if is_debug:
+                self.logger.debug("Sending: %s", dumps(request, indent=4))
+
+            future = asyncio.get_running_loop().create_future()
+            self._results[request_id] = future
+            try:
+                await self.__send(request)
+                result = await future
+            finally:
+                self._results.pop(request_id, None)
+                if not future.done():
+                    future.cancel()
 
             if not isinstance(result, types.Error):
                 break
@@ -745,6 +782,36 @@ class Client(Decorators, Methods):
             break
 
         return result
+
+    async def parseTextEntities(
+        self,
+        *,
+        text: str | None = "",
+        parse_mode: types.TextParseModeMarkdown | types.TextParseModeHTML | None = None,
+    ) -> types.Error | types.FormattedText:
+        """Parse text entities using TDLib."""
+        manager = self.client_manager
+        if (
+            manager is not None
+            and manager.is_running
+            and self.is_running
+            and not self.is_nats
+            and not self.__is_closing
+            and type(text) is str
+            and len(text) <= _MAX_SYNC_PARSE_LENGTH
+            and not self.logger.isEnabledFor(DEBUG)
+        ):
+            request = obj_to_dict(
+                {"@type": "parseTextEntities", "text": text, "parse_mode": parse_mode}
+            )
+            if result := manager._execute(request):
+                parsed = dict_to_obj(result, self)
+                if isinstance(parsed, types.Error) and parsed.message.startswith(
+                    "Failed to parse JSON object as TDLib request:"
+                ):
+                    raise ValueError(parsed.message)
+                return parsed
+        return await super().parseTextEntities(text=text, parse_mode=parse_mode)
 
     async def call_method(self, method: str, **kwargs) -> types.TlObject:
         r"""Call a method. with keyword arguments (``kwargs``) support
@@ -820,70 +887,154 @@ class Client(Decorators, Methods):
         ):
             raise RuntimeError("Instance is not running")
 
+        if self.__stop_task is None or self.__stop_task.done():
+            self.__is_closing = True
+            self.__stop_task = asyncio.create_task(self.__stop())
+        return await asyncio.shield(self.__stop_task)
+
+    async def __stop(self) -> bool:
         self.logger.info("Waiting for TDLib to close...")
+        if self.__closed_event is None:
+            self.__closed_event = asyncio.Event()
+        if self.__idle_event is None:
+            self.__idle_event = asyncio.Event()
+        if self.authorization_state == "authorizationStateClosed":
+            self.__closed_event.set()
+        try:
+            if not self.is_nats and self.authorization_state not in {
+                "authorizationStateClosing",
+                "authorizationStateClosed",
+            }:
+                try:
+                    await self.close()
+                except asyncio.CancelledError:
+                    if not self.__closed_event.is_set():
+                        raise
 
-        self.__is_closing = True
-
-        if self.authorization_state not in {
-            "authorizationStateClosing",
-            "authorizationStateClosed",
-        }:
-            await self.close()
-
-        if self.is_nats:
-            # fake closing because TDLib Server doesn't allow close() from workers
-            await self.process_update(
-                obj_to_dict(
-                    types.UpdateAuthorizationState(
-                        authorization_state=types.AuthorizationStateClosing()
+            if self.is_nats:
+                # TDLib Server does not allow workers to close its client.
+                for state in (
+                    types.AuthorizationStateClosing(),
+                    types.AuthorizationStateClosed(),
+                ):
+                    await self.process_update(
+                        obj_to_dict(
+                            types.UpdateAuthorizationState(authorization_state=state)
+                        )
                     )
-                )
-            )
-            await self.process_update(
-                obj_to_dict(
-                    types.UpdateAuthorizationState(
-                        authorization_state=types.AuthorizationStateClosed()
-                    )
-                )
-            )
 
-        await self.__closed_event.wait()
-
-        if self.is_nats:
-            await self.__nc.close()
-
-        self.__stop_client()
-
-        if self.client_manager and not self.client_manager.start_clients_on_add:
-            await self.client_manager.close()
-
+            await self.__closed_event.wait()
+        finally:
+            try:
+                if self.is_nats and self.__nc is not None:
+                    await self.__nc.close()
+            finally:
+                await self.__stop_client()
+                if self.__owns_client_manager:
+                    manager = self.client_manager
+                    if not manager._is_closing:
+                        await manager.close()
+                    self.client_manager = None
+                    self.client_id = None
+                    self.__owns_client_manager = False
+                self.__idle_event.set()
         self.logger.info("Instance closed")
-        self.__idle_event.set()
-
         return True
 
-    def _create_request_future(
-        self, request: dict, result_id: str | None = None, handle_result: bool = True
-    ) -> asyncio.Future:
-        result = asyncio.Future()
+    def _cancel_pending_requests(self) -> None:
+        for task in self.__nats_requests:
+            task.cancel()
+        self.__nats_requests.clear()
+        for results in (self._results, self.__message_results):
+            for future in results.values():
+                future.cancel()
+            results.clear()
+        self.__pending_message_responses.clear()
 
-        result.request = request
+    def _on_receiver_stopped(self) -> None:
+        self._cancel_pending_requests()
+        if self.__closed_event is not None:
+            self.__closed_event.set()
 
-        if handle_result:
-            self._results[
-                result_id if result_id is not None else request["@extra"]["id"]
-            ] = result
-        return result
+    async def _wait_for_message_send(
+        self,
+        chat_id: int,
+        send: Awaitable[types.Message | types.Messages | types.Error],
+    ) -> types.Message | types.Messages | types.Error:
+        responses = self.__pending_message_responses.get(chat_id)
+        if responses is None:
+            responses = self.__pending_message_responses[chat_id] = (
+                _PendingMessageResponses()
+            )
+        responses.count += 1
+        registered = []
+        waiter = None
+        try:
+            try:
+                result = await send
+                if isinstance(result, types.Error):
+                    return result
+
+                messages = (
+                    result.messages if isinstance(result, types.Messages) else (result,)
+                )
+                if not any(
+                    isinstance(message.sending_state, types.MessageSendingStatePending)
+                    for message in messages
+                ):
+                    return result
+                if self.__closed_event is not None and self.__closed_event.is_set():
+                    raise RuntimeError("Client is closed")
+
+                waiter = (
+                    MediaAlbumFuture(types.Messages(total_count=len(messages)))
+                    if isinstance(result, types.Messages)
+                    else asyncio.get_running_loop().create_future()
+                )
+                for message in messages:
+                    if not isinstance(
+                        message.sending_state, types.MessageSendingStatePending
+                    ):
+                        waiter.set_result(message)
+                        continue
+                    key = (message.chat_id, message.id)
+                    if key in responses.completed:
+                        waiter.set_result(responses.completed.pop(key))
+                    elif responses.overflowed:
+                        raise RuntimeError("Too many early TDLib send completions")
+                    else:
+                        self.__message_results[key] = waiter
+                        registered.append(key)
+            finally:
+                responses.count -= 1
+                if (
+                    not responses.count
+                    and self.__pending_message_responses.get(chat_id) is responses
+                ):
+                    del self.__pending_message_responses[chat_id]
+            return await waiter
+        finally:
+            for key in registered:
+                if self.__message_results.get(key) is waiter:
+                    del self.__message_results[key]
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
 
     async def __send(self, request: dict) -> None:
         if self.is_nats:
-            await self.__on_update(
-                await self.__nc.request(
+            task = asyncio.current_task()
+            if task is not None:
+                self.__nats_requests.add(task)
+            try:
+                reply = await self.__nc.request(
                     self.__requests_subject,
                     json_dumps(request, encode=True),
                     timeout=None,
                 )
-            )
+                await self.__on_update(reply)
+            finally:
+                if task is not None:
+                    self.__nats_requests.discard(task)
         else:
             self.client_manager.send(self.client_id, request)
 
@@ -1019,16 +1170,24 @@ class Client(Decorators, Methods):
 
         is_debug = self.logger.isEnabledFor(DEBUG)
 
-        if extra := update.get("@extra"):
-            result_id = extra["id"]
+        if isinstance(extra := update.get("@extra"), dict) and extra:
+            result_id = extra.get("id")
 
             if is_debug:
                 self.logger.debug(
                     f"Received result for {result_id}: {obj_to_json(update, indent=4)}"
                 )
 
-            if result_id and (result := self._results.pop(result_id, None)):
-                result.set_result(dict_to_obj(update, self))
+            if isinstance(result_id, str) and (
+                result := self._results.pop(result_id, None)
+            ):
+                if not result.done():
+                    try:
+                        decoded = dict_to_obj(update, self)
+                    except Exception as exc:
+                        result.set_exception(exc)
+                    else:
+                        result.set_result(decoded)
 
             elif update["@type"] == "error" and "option" in extra:
                 self.logger.error(f"{extra['option']}: {update['message']}")
@@ -1038,15 +1197,28 @@ class Client(Decorators, Methods):
         if is_debug:
             self.logger.debug(f"Received: {obj_to_json(update, indent=4)}")
 
-        update_obj = dict_to_obj(update, self)
-
-        if handler := self.__local_handlers.get(update.get("@type")):
+        update_type = update.get("@type")
+        handler = self.__local_handlers.get(update_type)
+        queued = self.__is_queue_worker
+        if handler is not None:
+            update_obj = dict_to_obj(update, self)
             self.loop.create_task(handler(update_obj))
 
-        if not self.is_nats and self.__is_queue_worker:
-            self.queue.put_nowait(update_obj)
-        else:
-            await self._handle_update(update_obj)
+        if queued and self.queue.full():
+            if not self.__update_queue_full:
+                self.logger.warning(
+                    "Update queue full. Dropping updates for user handlers."
+                )
+                self.__update_queue_full = True
+            return
+
+        if queued or update_type in self._current_handlers:
+            if handler is None:
+                update_obj = dict_to_obj(update, self)
+            if queued:
+                self.queue.put_nowait(update_obj)
+            else:
+                await self._handle_update(update_obj)
 
     def get_inner_object(self, update: types.TlObject):
         if isinstance(update, types.UpdateNewMessage):
@@ -1177,12 +1349,16 @@ class Client(Decorators, Methods):
                 await self.__run_finalizers(update)
 
     async def _queue_update_worker(self):
-        self.is_running = True
         while self.is_running:
+            update = await self.queue.get()
             try:
-                await self._handle_update(await self.queue.get())
+                await self._handle_update(update)
             except Exception:
                 self.logger.exception("Got worker exception")
+            finally:
+                self.queue.task_done()
+                if self.queue.empty():
+                    self.__update_queue_full = False
 
     async def set_td_parameters(self):
         r"""Make a call to :meth:`~pytdbot.Client.setTdlibParameters` with the current client init parameters
@@ -1251,6 +1427,11 @@ class Client(Decorators, Methods):
         self, update: types.UpdateAuthorizationState
     ):
         self.__authorization_state = update.authorization_state.getType()
+        if self.__is_closing and self.authorization_state not in {
+            "authorizationStateClosing",
+            "authorizationStateClosed",
+        }:
+            return
 
         self.logger.info(
             f"Authorization state changed to {self.authorization_state.removeprefix('authorizationState')}"
@@ -1281,8 +1462,10 @@ class Client(Decorators, Methods):
         if self.authorization_state == "authorizationStateClosing":
             self.__is_closing = True
         elif self.authorization_state == "authorizationStateClosed":
-            self.__closed_event.set()
-            if self.__is_closing is False:
+            self._cancel_pending_requests()
+            if self.__closed_event is not None:
+                self.__closed_event.set()
+            if self.__stop_task is None:
                 await self.stop()
 
     async def __handle_connection_state(self, update: types.UpdateConnectionState):
@@ -1294,27 +1477,44 @@ class Client(Decorators, Methods):
     async def __handle_update_message_succeeded(
         self, update: types.UpdateMessageSendSucceeded
     ):
-        m_id = f"{update.message.chat_id}:{update.old_message_id}"
-
-        if result := self._results.pop(m_id, None):
-            result.set_result(update.message)
+        self.__resolve_message_send(
+            update.message.chat_id, update.old_message_id, update.message
+        )
 
     async def __handle_update_message_failed(
         self, update: types.UpdateMessageSendFailed
     ):
-        await self.deleteMessages(
-            chat_id=update.message.chat_id,
-            message_ids=[
-                update.message.id,
-            ],
+        self.__resolve_message_send(
+            update.message.chat_id,
+            update.old_message_id,
+            update.message if update.message.media_album_id else update.error,
         )
-
-        m_id = f"{update.message.chat_id}:{update.old_message_id}"
-
-        if result := self._results.pop(m_id, None):
-            result.set_result(
-                update.error if not update.message.media_album_id else update.message
+        try:
+            await self.deleteMessages(
+                chat_id=update.message.chat_id, message_ids=[update.message.id]
             )
+        except Exception:
+            self.logger.exception("Failed to delete message after send failure")
+
+    def __resolve_message_send(
+        self, chat_id: int, message_id: int, result: types.Message | types.Error
+    ) -> None:
+        key = (chat_id, message_id)
+        if (waiter := self.__message_results.pop(key, None)) is not None:
+            if not waiter.done():
+                waiter.set_result(result)
+            return
+
+        # A completion can arrive before sendMessage returns its temporary ID.
+        # Chat ID 0 covers callback replies where the chat is not known yet.
+        for pending_chat_id in (chat_id, 0):
+            if (
+                responses := self.__pending_message_responses.get(pending_chat_id)
+            ) is not None:
+                if len(responses.completed) < _MAX_EARLY_SEND_RESULTS:
+                    responses.completed[key] = result
+                else:
+                    responses.overflowed = True
 
     async def __handle_update_option(self, update: types.UpdateOption):
         if isinstance(update.value, types.OptionValueBoolean):
@@ -1417,13 +1617,20 @@ class Client(Decorators, Methods):
             await self.stop()
             raise AuthorizationError(res.message)
 
-    def __stop_client(self) -> None:
+    async def __stop_client(self) -> None:
         self.is_authenticated = False
         self.is_running = False
+        self._cancel_pending_requests()
 
         if self.__is_queue_worker:
+            self.__is_queue_worker = False
             for worker_task in self._workers_tasks:
                 worker_task.cancel()
+            await asyncio.gather(*self._workers_tasks, return_exceptions=True)
+            while not self.queue.empty():
+                self.queue.get_nowait()
+                self.queue.task_done()
+            self.__update_queue_full = False
 
     def _register_signal_handlers(self):
         def _handle_signal():
